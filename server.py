@@ -1965,6 +1965,65 @@ AUTH_PAIR_TTL = 600.0
 AUTH_PAIR_SESSIONS: dict[str, dict[str, Any]] = {}
 
 
+def _make_pair_code(target: str, room_code: str) -> str:
+    exp = int(time.time() + AUTH_PAIR_TTL)
+    nonce = "".join(SYS_RNG.choices(CODE_ALPHABET, k=6))
+    payload = f"{room_code}:{1 if target == 'regie' else 0}:{exp}:{nonce}"
+    b64 = base64.urlsafe_b64encode(payload.encode("ascii")).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        _AUTH_SECRET.encode("utf-8"),
+        b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    return f"{b64}.{sig}"
+
+
+def _parse_pair_code(pair_code: str) -> dict[str, Any] | None:
+    if not pair_code or "." not in pair_code:
+        return None
+    try:
+        b64, sig = pair_code.strip().split(".", 1)
+        expected_sig = hmac.new(
+            _AUTH_SECRET.encode("utf-8"),
+            b64.encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()[:16]
+        if not hmac.compare_digest(sig.lower(), expected_sig.lower()):
+            return None
+        padded = b64 + "=" * (-len(b64) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("ascii")
+        room_code, t_flag, exp_s, _ = raw.split(":", 3)
+        if int(exp_s) < int(time.time()):
+            return None
+        return {
+            "code": pair_code.strip(),
+            "target": "regie" if t_flag == "1" else "page",
+            "room": normalize_code(room_code),
+            "created_at": time.monotonic(),
+            "approved": False,
+            "username": "",
+            "role": "",
+            "token": "",
+        }
+    except Exception:
+        return None
+
+
+def _get_or_restore_pair_session(raw_code: str) -> dict[str, Any] | None:
+    _cleanup_pair_sessions()
+    clean = raw_code.strip()
+    sess = AUTH_PAIR_SESSIONS.get(clean) or AUTH_PAIR_SESSIONS.get(clean.upper())
+    if sess is not None:
+        return sess
+    parsed = _parse_pair_code(clean)
+    if parsed is not None:
+        if parsed["room"] and parsed["room"] not in rooms:
+            rooms[parsed["room"]] = Room(parsed["room"])
+        AUTH_PAIR_SESSIONS[parsed["code"]] = parsed
+        return parsed
+    return None
+
+
 def _cleanup_pair_sessions() -> None:
     now = time.monotonic()
     for code, sess in list(AUTH_PAIR_SESSIONS.items()):
@@ -1982,11 +2041,7 @@ async def api_auth_pair_create(body: dict[str, Any] = Body(default={})) -> dict[
     if room_code not in rooms:
         rooms[room_code] = Room(room_code)
 
-    while True:
-        pair_code = "".join(SYS_RNG.choices(CODE_ALPHABET, k=8))
-        if pair_code not in AUTH_PAIR_SESSIONS:
-            break
-
+    pair_code = _make_pair_code(target, room_code)
     AUTH_PAIR_SESSIONS[pair_code] = {
         "code": pair_code,
         "target": target,
@@ -2007,9 +2062,7 @@ async def api_auth_pair_create(body: dict[str, Any] = Body(default={})) -> dict[
 
 @app.get("/api/auth/pair-status")
 async def api_auth_pair_status(code: str = "", consume: int = 0) -> dict[str, Any]:
-    _cleanup_pair_sessions()
-    clean_code = code.strip().upper()
-    sess = AUTH_PAIR_SESSIONS.get(clean_code)
+    sess = _get_or_restore_pair_session(code)
     if sess is None:
         return {"ok": False, "expired": True}
     if not sess["approved"]:
@@ -2029,19 +2082,17 @@ async def api_auth_pair_status(code: str = "", consume: int = 0) -> dict[str, An
         "token": sess["token"] if consume else "",
     }
     if consume == 1:
-        AUTH_PAIR_SESSIONS.pop(clean_code, None)
+        AUTH_PAIR_SESSIONS.pop(sess["code"], None)
     return res
 
 
 @app.post("/api/auth/pair-login")
 async def api_auth_pair_login(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    _cleanup_pair_sessions()
-    pair_code = str(body.get("pair_code") or "").strip().upper()
+    pair_code = str(body.get("pair_code") or "").strip()
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
-    new_password = str(body.get("new_password") or "")
 
-    sess = AUTH_PAIR_SESSIONS.get(pair_code)
+    sess = _get_or_restore_pair_session(pair_code)
     if sess is None:
         raise HTTPException(
             status_code=404,
@@ -2358,7 +2409,11 @@ async def api_tv_cmd(request: Request, body: dict[str, Any] = Body(...)) -> dict
 async def api_player_state(
     request: Request, room: str = "", player_id: str = ""
 ) -> dict[str, Any]:
-    r_obj = rooms.get(normalize_code(room))
+    clean_room = normalize_code(room)
+    r_obj = rooms.get(clean_room)
+    if r_obj is None and IS_VERCEL and len(clean_room) == CODE_LENGTH:
+        r_obj = Room(clean_room)
+        rooms[clean_room] = r_obj
     if r_obj is None:
         return {
             "ok": False,
@@ -2388,7 +2443,11 @@ async def api_player_state(
 async def api_player_cmd(
     request: Request, body: dict[str, Any] = Body(...)
 ) -> dict[str, Any]:
-    r_obj = rooms.get(normalize_code(str(body.get("room") or "")))
+    clean_room = normalize_code(str(body.get("room") or ""))
+    r_obj = rooms.get(clean_room)
+    if r_obj is None and IS_VERCEL and len(clean_room) == CODE_LENGTH:
+        r_obj = Room(clean_room)
+        rooms[clean_room] = r_obj
     if r_obj is None:
         return {
             "ok": False,

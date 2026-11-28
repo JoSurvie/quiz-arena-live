@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#1e1b4b" />
   <title>Laser Quiz</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+  <script src="/static/qrcode.min.js"></script>
+  <script src="/static/confetti.browser.min.js"></script>
   <style>
     html, body { height: 100%; overflow-x: hidden; }
     html.tv-mode {
@@ -235,9 +235,44 @@
   const app = document.getElementById("app");
   const params = new URLSearchParams(window.location.search);
   const ROOM_PARAM = (params.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
-  const TV_AUTH_PARAM = (params.get("tv_auth") || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const TV_AUTH_PARAM = (params.get("tv_auth") || "").trim().replace(/[^A-Za-z0-9._-]/g, "");
   const WS_BASE = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
   const IS_VERCEL_HOST = /\.vercel\.app$/i.test(location.hostname);
+
+  function renderQRCode(box, text, size = 256) {
+    if (!box || !text) return;
+    box.innerHTML = "";
+    if (typeof window.QRCode === "function") {
+      try {
+        new QRCode(box, {
+          text,
+          width: size,
+          height: size,
+          colorDark: "#1e1b4b",
+          colorLight: "#ffffff",
+          correctLevel: QRCode.CorrectLevel.M,
+        });
+        const canvas = box.querySelector("canvas");
+        const img = box.querySelector("img");
+        if (canvas && img) {
+          try {
+            const dataUrl = canvas.toDataURL("image/png");
+            if (dataUrl && dataUrl.startsWith("data:image/")) {
+              img.src = dataUrl;
+              img.style.display = "block";
+              canvas.style.display = "none";
+            }
+          } catch (_) {}
+        }
+        return;
+      } catch (_) {}
+    }
+    const fallbackImg = document.createElement("img");
+    fallbackImg.alt = "QR Code";
+    fallbackImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=${size}x${size}&color=1e1b4b&bgcolor=ffffff&data=${encodeURIComponent(text)}`;
+    fallbackImg.className = "w-full h-auto block";
+    box.appendChild(fallbackImg);
+  }
 
   function esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1122,8 +1157,8 @@
     const pairTimers = {};
 
     function stopPairingQR(containerId) {
-      if (pairTimers[containerId]) {
-        clearInterval(pairTimers[containerId]);
+      if (pairTimers[containerId] !== undefined) {
+        if (pairTimers[containerId] !== -1) clearInterval(pairTimers[containerId]);
         delete pairTimers[containerId];
       }
     }
@@ -1153,6 +1188,7 @@
       const box = $(containerId);
       if (!box) return;
       box.innerHTML = `<div class="text-xs text-slate-600 font-bold py-6 text-center">QR…</div>`;
+      pairTimers[containerId] = -1;
       try {
         const res = await fetch("/api/auth/pair-create", {
           method: "POST",
@@ -1161,6 +1197,7 @@
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
+          delete pairTimers[containerId];
           box.innerHTML = `<div class="text-xs text-rose-600 font-bold p-2 text-center">Erreur QR</div>`;
           return;
         }
@@ -1168,16 +1205,9 @@
           roomCode = data.room;
           localStorage.setItem("qal_tv_room", roomCode);
         }
-        box.innerHTML = "";
+        if (pairTimers[containerId] !== -1) return;
         const authUrl = `${window.location.origin}/?tv_auth=${encodeURIComponent(data.pair_code)}&target=${encodeURIComponent(target)}`;
-        new QRCode(box, {
-          text: authUrl,
-          width: 256,
-          height: 256,
-          colorDark: "#1e1b4b",
-          colorLight: "#ffffff",
-          correctLevel: QRCode.CorrectLevel.M,
-        });
+        renderQRCode(box, authUrl, 256);
 
         pairTimers[containerId] = setInterval(async () => {
           if (!isPairingVisible(containerId)) {
@@ -1214,6 +1244,7 @@
           } catch (_) {}
         }, 1500);
       } catch (_) {
+        delete pairTimers[containerId];
         box.innerHTML = `<div class="text-xs text-rose-600 font-bold p-2 text-center">Hors ligne</div>`;
       }
     }
@@ -1486,8 +1517,7 @@
         renderPhotoboothStrip(true);
         applyPhotoboothVisibility();
         const box = $("big-qr");
-        box.innerHTML = "";
-        new QRCode(box, { text: joinUrl(), width: 512, height: 512, colorDark: "#1e1b4b", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M });
+        renderQRCode(box, joinUrl(), 512);
       } else if (s.phase === "QUESTION" && s.question) {
         main.innerHTML = `
           <div class="h-full flex flex-col px-4 sm:px-6 pb-2 sm:pb-3 gap-1.5 sm:gap-2.5 overflow-hidden">
@@ -1882,8 +1912,7 @@
       if (roomCode && miniQrFor !== roomCode) {
         miniQrFor = roomCode;
         const box = $("mini-qr");
-        box.innerHTML = "";
-        new QRCode(box, { text: joinUrl(), width: 256, height: 256, colorDark: "#1e1b4b", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M });
+        renderQRCode(box, joinUrl(), 256);
         setText("mini-code", roomCode);
       }
 
@@ -3035,9 +3064,8 @@
             });
             const data = await res.json();
             if (res.ok && data.ok) {
-              qbox.innerHTML = "";
               const authUrl = `${window.location.origin}/?tv_auth=${encodeURIComponent(data.pair_code)}&target=regie`;
-              new QRCode(qbox, { text: authUrl, width: 256, height: 256, colorDark: "#1e1b4b", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M });
+              renderQRCode(qbox, authUrl, 256);
             }
           } catch (_) {}
         }
