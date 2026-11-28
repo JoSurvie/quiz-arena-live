@@ -265,7 +265,9 @@
           } catch (_) {}
         }
         return;
-      } catch (_) {}
+      } catch (_) {
+        box.innerHTML = "";
+      }
     }
     const fallbackImg = document.createElement("img");
     fallbackImg.alt = "QR Code";
@@ -313,6 +315,10 @@
     let pendingChangeSource = "regie";
     let tvStarted = false;
     let pbIntervalStarted = false;
+    let httpMode = IS_VERCEL_HOST;
+    let httpPollTimer = null;
+    let httpInitSent = false;
+    const pairTimers = {};
 
     // --- Photobooth (cookies locaux par magasin) ---------------------------
     let pbStores = (() => {
@@ -906,7 +912,7 @@
       if ($("lobby-lang-select")) $("lobby-lang-select").value = pbOpts.lobbyLang === "en" ? "en" : "fr";
       applyPhotoboothVisibility();
       applyLobbyTranslations();
-      send("SET_PHOTOBOOTH_STORE", { store: pbSelectedStore });
+      if (tvStarted) send("SET_PHOTOBOOTH_STORE", { store: pbSelectedStore });
     }
     $("lobby-lang-select").onchange = (e) => {
       pbOpts.lobbyLang = e.target.value === "en" ? "en" : "fr";
@@ -1050,10 +1056,6 @@
     requestWakeLock();
 
     // --- WebSocket & Fallback HTTP Polling (Vercel) & Authentification TV ---
-    let httpMode = IS_VERCEL_HOST;
-    let httpPollTimer = null;
-    let httpInitSent = false;
-
     function applyTvPayload(room, st) {
       if (room) {
         if (room !== roomCode) { lastKey = ""; miniQrFor = ""; }
@@ -1153,8 +1155,6 @@
           .catch(() => {});
       }
     }
-
-    const pairTimers = {};
 
     function stopPairingQR(containerId) {
       if (pairTimers[containerId] !== undefined) {
@@ -2000,6 +2000,8 @@
     let manualJoinRequired = false;
     let kickedReason = "";
     let ws = null, state = null, lastKey = "", joinSent = false, pendingChoice = null, celebrated = "", editing = false;
+    let httpMode = IS_VERCEL_HOST;
+    let httpPollTimer = null;
 
     const isEn = () => ((state && state.joined && !editing ? state.my_lang : selectedLang) === "en");
 
@@ -2034,9 +2036,6 @@
     };
 
     if (code.length !== 5) { showError("Code de salle invalide. Scannez à nouveau le QR code affiché sur la TV."); return; }
-
-    let httpMode = IS_VERCEL_HOST;
-    let httpPollTimer = null;
 
     function handlePlayerIncoming(msg) {
       if (!msg) return;
@@ -2749,6 +2748,8 @@
       let mPbStores = DEFAULT_STORES.map(s => ({ ...s }));
       let mPbSelectedStore = mPbStores[0].name;
       let mPbOpts = { enabled: true, speedSec: 4, order: "asc", ctaAnim: "neon_zoom", lobbyLang: "fr" };
+      let regieHttpMode = IS_VERCEL_HOST;
+      let regieHttpTimer = null;
 
       app.innerHTML = `
         <div class="h-[100dvh] flex flex-col max-w-xl mx-auto">
@@ -2904,9 +2905,6 @@
       $("mr-down-top").onclick = () => scrollMobileRegie(240);
       $("mr-up-bot").onclick = () => scrollMobileRegie(-240);
       $("mr-down-bot").onclick = () => scrollMobileRegie(240);
-
-      let regieHttpMode = IS_VERCEL_HOST;
-      let regieHttpTimer = null;
 
       function sendTv(type, extra = {}) {
         if (ws && ws.readyState === WebSocket.OPEN) {
