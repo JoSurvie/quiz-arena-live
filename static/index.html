@@ -237,6 +237,7 @@
   const ROOM_PARAM = (params.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
   const TV_AUTH_PARAM = (params.get("tv_auth") || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   const WS_BASE = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
+  const IS_VERCEL_HOST = /\.vercel\.app$/i.test(location.hostname);
 
   function esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1013,11 +1014,67 @@
     updateWakeBadge();
     requestWakeLock();
 
-    // --- WebSocket & Authentification TV -----------------------------------
+    // --- WebSocket & Fallback HTTP Polling (Vercel) & Authentification TV ---
+    let httpMode = IS_VERCEL_HOST;
+    let httpPollTimer = null;
+    let httpInitSent = false;
+
+    function applyTvPayload(room, st) {
+      if (room) {
+        if (room !== roomCode) { lastKey = ""; miniQrFor = ""; }
+        roomCode = room;
+        localStorage.setItem("qal_tv_room", roomCode);
+      }
+      if (st) {
+        state = st;
+        render();
+      }
+      if (!httpInitSent) {
+        httpInitSent = true;
+        pushPhotoboothConfig({ init_only: true });
+      }
+    }
+
+    async function pollTvHttpOnce() {
+      try {
+        const qs = roomCode ? `?room=${encodeURIComponent(roomCode)}` : "";
+        const res = await fetch(`/api/tv/state${qs}`, { cache: "no-store" });
+        const data = await res.json();
+        if (res.ok && data && data.ok) {
+          setText("conn", "🟢 Connecté");
+          applyTvPayload(data.room, data.state);
+        }
+      } catch (_) {
+        setText("conn", "🔴 Reconnexion…");
+      }
+    }
+
+    function startTvHttpPolling() {
+      if (httpPollTimer) return;
+      const tick = async () => {
+        await pollTvHttpOnce();
+        const delay = (state && state.speed === 5) ? 350 : 1000;
+        httpPollTimer = setTimeout(tick, delay);
+      };
+      tick();
+    }
+
     function connect() {
+      if (httpMode) {
+        startTvHttpPolling();
+        return;
+      }
       const qs = roomCode ? `?room=${encodeURIComponent(roomCode)}` : "";
-      ws = new WebSocket(`${WS_BASE}/ws/tv${qs}`);
+      let opened = false;
+      try {
+        ws = new WebSocket(`${WS_BASE}/ws/tv${qs}`);
+      } catch (_) {
+        httpMode = true;
+        startTvHttpPolling();
+        return;
+      }
       ws.onopen = () => {
+        opened = true;
         setText("conn", "🟢 Connecté");
         pushPhotoboothConfig({ init_only: true });
       };
@@ -1032,9 +1089,35 @@
           render();
         }
       };
-      ws.onclose = () => { setText("conn", "🔴 Reconnexion…"); setTimeout(connect, 2000); };
+      ws.onclose = () => {
+        if (!opened) {
+          httpMode = true;
+          startTvHttpPolling();
+          return;
+        }
+        setText("conn", "🔴 Reconnexion…");
+        setTimeout(connect, 2000);
+      };
     }
-    function send(type, extra = {}) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...extra })); }
+
+    function send(type, extra = {}) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type, ...extra }));
+        return;
+      }
+      if (httpMode) {
+        fetch("/api/tv/cmd", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: roomCode, type, ...extra }),
+        })
+          .then(r => r.json())
+          .then(data => {
+            if (data && data.ok) applyTvPayload(data.room, data.state);
+          })
+          .catch(() => {});
+      }
+    }
 
     const pairTimers = {};
 
@@ -1923,44 +2006,117 @@
 
     if (code.length !== 5) { showError("Code de salle invalide. Scannez à nouveau le QR code affiché sur la TV."); return; }
 
-    function connect() {
-      ws = new WebSocket(`${WS_BASE}/ws/player/${code}/${pid}`);
-      ws.onopen = () => { joinSent = false; };
-      ws.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "error") {
-          if (!state || !state.joined) showError(msg.message);
-          return;
+    let httpMode = IS_VERCEL_HOST;
+    let httpPollTimer = null;
+
+    function handlePlayerIncoming(msg) {
+      if (!msg) return;
+      if (msg.type === "error") {
+        if (!state || !state.joined) showError(msg.message);
+        return;
+      }
+      if (msg.type === "kicked") {
+        manualJoinRequired = true;
+        kickedReason = msg.reason || "Tu as été retiré de la partie.";
+        editing = false;
+        pendingChoice = null;
+        if (state) {
+          state.joined = false;
+          lastKey = "";
+          render();
         }
-        if (msg.type === "kicked") {
-          manualJoinRequired = true;
-          kickedReason = msg.reason || "Tu as été retiré de la partie.";
-          editing = false;
-          pendingChoice = null;
-          if (state) {
-            state.joined = false;
-            lastKey = "";
-            render();
-          }
-          return;
-        }
-        if (msg.type !== "state") return;
-        state = msg;
-        if (!state.joined && profile && profile.name && !joinSent && !manualJoinRequired) {
-          joinSent = true;
-          sendMsg({ type: "JOIN", name: profile.name, avatar: profile.avatar, beginner: !!profile.beginner, lang: profile.lang === "en" ? "en" : "fr" });
-        }
-        if (state.joined) {
-          selectedBeginner = !!state.my_beginner;
-          selectedLang = state.my_lang === "en" ? "en" : "fr";
-          manualJoinRequired = false;
-        }
-        if (state.phase !== "QUESTION" || state.my_answer !== null) pendingChoice = null;
-        render();
-      };
-      ws.onclose = () => setTimeout(connect, 2500);
+        return;
+      }
+      if (msg.type !== "state") return;
+      state = msg;
+      if (!state.joined && profile && profile.name && !joinSent && !manualJoinRequired) {
+        joinSent = true;
+        sendMsg({ type: "JOIN", name: profile.name, avatar: profile.avatar, beginner: !!profile.beginner, lang: profile.lang === "en" ? "en" : "fr" });
+      }
+      if (state.joined) {
+        selectedBeginner = !!state.my_beginner;
+        selectedLang = state.my_lang === "en" ? "en" : "fr";
+        manualJoinRequired = false;
+      }
+      if (state.phase !== "QUESTION" || state.my_answer !== null) pendingChoice = null;
+      render();
     }
-    function sendMsg(o) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o)); }
+
+    async function pollPlayerHttpOnce() {
+      try {
+        const res = await fetch(`/api/player/state?room=${encodeURIComponent(code)}&player_id=${encodeURIComponent(pid)}`, { cache: "no-store" });
+        const data = await res.json();
+        if (!data) return;
+        if (data.error) {
+          handlePlayerIncoming({ type: "error", message: data.error });
+          return;
+        }
+        if (data.kicked) {
+          handlePlayerIncoming({ type: "kicked", reason: data.reason });
+        }
+        if (data.state) {
+          handlePlayerIncoming(data.state);
+        }
+      } catch (_) {}
+    }
+
+    function startPlayerHttpPolling() {
+      if (httpPollTimer) return;
+      joinSent = false;
+      const tick = async () => {
+        await pollPlayerHttpOnce();
+        httpPollTimer = setTimeout(tick, 1000);
+      };
+      tick();
+    }
+
+    function connect() {
+      if (httpMode) {
+        startPlayerHttpPolling();
+        return;
+      }
+      let opened = false;
+      try {
+        ws = new WebSocket(`${WS_BASE}/ws/player/${code}/${pid}`);
+      } catch (_) {
+        httpMode = true;
+        startPlayerHttpPolling();
+        return;
+      }
+      ws.onopen = () => { opened = true; joinSent = false; };
+      ws.onmessage = (ev) => {
+        handlePlayerIncoming(JSON.parse(ev.data));
+      };
+      ws.onclose = () => {
+        if (!opened) {
+          httpMode = true;
+          startPlayerHttpPolling();
+          return;
+        }
+        setTimeout(connect, 2500);
+      };
+    }
+
+    function sendMsg(o) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(o));
+        return;
+      }
+      if (httpMode) {
+        fetch("/api/player/cmd", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: code, player_id: pid, ...o }),
+        })
+          .then(r => r.json())
+          .then(data => {
+            if (!data) return;
+            if (data.error) handlePlayerIncoming({ type: "error", message: data.error });
+            if (data.state) handlePlayerIncoming(data.state);
+          })
+          .catch(() => {});
+      }
+    }
     connect();
 
     function showError(message) {
@@ -2720,8 +2876,29 @@
       $("mr-up-bot").onclick = () => scrollMobileRegie(-240);
       $("mr-down-bot").onclick = () => scrollMobileRegie(240);
 
+      let regieHttpMode = IS_VERCEL_HOST;
+      let regieHttpTimer = null;
+
       function sendTv(type, extra = {}) {
-        if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...extra }));
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type, ...extra }));
+          return;
+        }
+        if (regieHttpMode) {
+          fetch("/api/tv/cmd", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ room: roomCode, type, ...extra }),
+          })
+            .then(r => r.json())
+            .then(data => {
+              if (data && data.ok && data.state) {
+                state = data.state;
+                updateMobileRegie();
+              }
+            })
+            .catch(() => {});
+        }
       }
       function pushMobilePbConfig(extra = {}) {
         sendTv("SET_PHOTOBOOTH_CONFIG", {
@@ -2775,9 +2952,39 @@
       }
       syncMobilePbControls();
 
+      function startRegieHttpPolling() {
+        if (regieHttpTimer) return;
+        const tick = async () => {
+          try {
+            const res = await fetch(`/api/tv/state?room=${encodeURIComponent(roomCode)}`, { cache: "no-store" });
+            const data = await res.json();
+            if (res.ok && data && data.ok && data.state) {
+              setText("mregie-conn", "🟢 Connecté");
+              state = data.state;
+              updateMobileRegie();
+            }
+          } catch (_) {
+            setText("mregie-conn", "🔴 Reconnexion…");
+          }
+          regieHttpTimer = setTimeout(tick, 1000);
+        };
+        tick();
+      }
+
       function connectRegieWs() {
-        ws = new WebSocket(`${WS_BASE}/ws/tv?room=${encodeURIComponent(roomCode)}`);
-        ws.onopen = () => setText("mregie-conn", "🟢 Connecté");
+        if (regieHttpMode) {
+          startRegieHttpPolling();
+          return;
+        }
+        let opened = false;
+        try {
+          ws = new WebSocket(`${WS_BASE}/ws/tv?room=${encodeURIComponent(roomCode)}`);
+        } catch (_) {
+          regieHttpMode = true;
+          startRegieHttpPolling();
+          return;
+        }
+        ws.onopen = () => { opened = true; setText("mregie-conn", "🟢 Connecté"); };
         ws.onmessage = (ev) => {
           const msg = JSON.parse(ev.data);
           if (msg.type === "state") {
@@ -2785,7 +2992,15 @@
             updateMobileRegie();
           }
         };
-        ws.onclose = () => { setText("mregie-conn", "🔴 Reconnexion…"); setTimeout(connectRegieWs, 2000); };
+        ws.onclose = () => {
+          if (!opened) {
+            regieHttpMode = true;
+            startRegieHttpPolling();
+            return;
+          }
+          setText("mregie-conn", "🔴 Reconnexion…");
+          setTimeout(connectRegieWs, 2000);
+        };
       }
       connectRegieWs();
 

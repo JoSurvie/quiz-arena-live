@@ -14,6 +14,7 @@ import os
 import random
 import re
 import secrets
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -25,13 +26,19 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 QUESTIONS_FILE = BASE_DIR / "questions.json"
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+WRITABLE_DIR = (
+    Path(tempfile.gettempdir())
+    if (IS_VERCEL or not os.access(BASE_DIR, os.W_OK))
+    else BASE_DIR
+)
 
 # Durées des phases (en secondes "de jeu")
 LOBBY_DURATION = 240
@@ -71,7 +78,7 @@ DEFAULT_STORES: list[dict[str, str]] = [
 GOOGLE_SHEET_ID = "1ZJ-sDjjC74DrQmhNJDXOargA7OH-4HJJ2ecenpQX0sI"
 GOOGLE_SHEET_URL = f"https://docs.google.com/spreadsheets/d/{GOOGLE_SHEET_ID}/edit?gid=0#gid=0"
 DEFAULT_SHEETS_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzN4UOWzIC1JEsIYFr8qXAXBHSxTjqnuqgX5cdBENIBi-owIYLAk835w5lO_Zz5SpszpA/exec"
-STATS_CONFIG_FILE = BASE_DIR / "stats_config.json"
+STATS_CONFIG_FILE = WRITABLE_DIR / "stats_config.json"
 STATS_HEADERS = [
     "Horodatage",
     "Adresse IP de la session",
@@ -90,7 +97,7 @@ LAST_PUSH_STATUS: dict[str, Any] = {
 # --------------------------------------------------------------------------- #
 # Gestion des utilisateurs (LGE / AdminLGE) & Blocage de page
 # --------------------------------------------------------------------------- #
-AUTH_CONFIG_FILE = BASE_DIR / "auth_config.json"
+AUTH_CONFIG_FILE = WRITABLE_DIR / "auth_config.json"
 DEFAULT_LGE_PASSWORD = os.environ.get("LGE_DEFAULT_PASSWORD", "LGE2026")
 DEFAULT_ADMIN_PASSWORD = os.environ.get("ADMIN_DEFAULT_PASSWORD", "Admin2026!")
 _AUTH_SECRET = os.environ.get("LGE_AUTH_SECRET", "laser-quiz-lge-permanent-secret-2026")
@@ -106,8 +113,8 @@ def _hash_password(password: str, salt: str) -> str:
 
 
 def _build_default_auth_state() -> dict[str, Any]:
-    lge_salt = secrets.token_hex(16)
-    admin_salt = secrets.token_hex(16)
+    lge_salt = hashlib.sha256(f"{_AUTH_SECRET}:LGE".encode("utf-8")).hexdigest()[:32]
+    admin_salt = hashlib.sha256(f"{_AUTH_SECRET}:AdminLGE".encode("utf-8")).hexdigest()[:32]
     return {
         "page_lock_enabled": True,
         "users": {
@@ -130,10 +137,13 @@ def _build_default_auth_state() -> dict[str, Any]:
 
 
 def _save_auth_state(state: dict[str, Any]) -> None:
-    AUTH_CONFIG_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    try:
+        AUTH_CONFIG_FILE.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
 
 def _load_auth_state() -> dict[str, Any]:
@@ -210,7 +220,10 @@ def _find_user(username: str) -> dict[str, Any] | None:
 
 
 def _now_quebec_str() -> str:
-    tz = ZoneInfo("America/Toronto") if ZoneInfo is not None else timezone(timedelta(hours=-5))
+    try:
+        tz = ZoneInfo("America/Toronto") if ZoneInfo is not None else timezone(timedelta(hours=-5))
+    except Exception:
+        tz = timezone(timedelta(hours=-5))
     return datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -220,29 +233,30 @@ def _format_duration(seconds: float) -> str:
     return f"{mins}m {secs:02d}s" if mins > 0 else f"{secs}s"
 
 
-def _extract_client_ip(websocket: WebSocket) -> str:
-    xff = websocket.headers.get("x-forwarded-for", "")
+def _extract_client_ip(conn: Request | WebSocket) -> str:
+    xff = conn.headers.get("x-forwarded-for", "")
     if xff:
         first = xff.split(",")[0].strip()
         if first:
             return first
-    xri = websocket.headers.get("x-real-ip", "").strip()
+    xri = conn.headers.get("x-real-ip", "").strip()
     if xri:
         return xri
-    if websocket.client and websocket.client.host:
-        return str(websocket.client.host)
+    if conn.client and conn.client.host:
+        return str(conn.client.host)
     return "Inconnue"
 
 
 def get_sheets_webhook_url() -> str:
-    if STATS_CONFIG_FILE.exists():
-        try:
-            data = json.loads(STATS_CONFIG_FILE.read_text(encoding="utf-8"))
-            url = str(data.get("webhook_url") or "").strip()
-            if url:
-                return url
-        except Exception:
-            pass
+    for cfg_file in (STATS_CONFIG_FILE, BASE_DIR / "stats_config.json"):
+        if cfg_file.exists():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                url = str(data.get("webhook_url") or "").strip()
+                if url:
+                    return url
+            except Exception:
+                pass
     env_url = os.environ.get("GOOGLE_SHEETS_WEBHOOK_URL", "").strip()
     return env_url or DEFAULT_SHEETS_WEBHOOK_URL
 
@@ -251,10 +265,13 @@ def set_sheets_webhook_url(url: str) -> str:
     cleaned = url.strip()
     if cleaned and not cleaned.startswith(("https://", "http://")):
         raise ValueError("URL Webhook invalide.")
-    STATS_CONFIG_FILE.write_text(
-        json.dumps({"webhook_url": cleaned}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    try:
+        STATS_CONFIG_FILE.write_text(
+            json.dumps({"webhook_url": cleaned}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
     return cleaned
 
 
@@ -411,6 +428,9 @@ DEFAULT_PHOTOBOOTH_STORES: list[dict[str, str]] = [
 ]
 
 
+HTTP_ACTIVE_WINDOW = 6.5
+
+
 class Player:
     def __init__(self, player_id: str, is_bot: bool = False):
         self.id = player_id
@@ -418,6 +438,7 @@ class Player:
         self.avatar = "🙂"
         self.score = 0
         self.ws: WebSocket | None = None
+        self.last_http_seen: float | None = None
         self.is_bot = is_bot
         self.bot_accuracy = 0.65
         self.bot_planned_choice: int | None = None
@@ -443,7 +464,11 @@ class Player:
 
     @property
     def is_connected(self) -> bool:
-        return self.ws is not None or self.is_bot
+        if self.ws is not None or self.is_bot:
+            return True
+        if self.last_http_seen is not None:
+            return (time.monotonic() - self.last_http_seen) < HTTP_ACTIVE_WINDOW
+        return False
 
     def reset_round(self) -> None:
         self.answer = None
@@ -495,6 +520,8 @@ class Room:
         self.fastest_record: dict[str, Any] | None = None
         self.round_events: list[dict[str, Any]] = []
         self.pending_kicks: list[tuple[WebSocket, str]] = []
+        self.pending_http_kicks: dict[str, str] = {}
+        self._pending_stats_tasks: set[asyncio.Task[Any]] = set()
         self.game_had_players = False
         self.session_ip: str = ""
         self.photobooth_store: str = DEFAULT_PHOTOBOOTH_STORES[0]["name"]
@@ -854,8 +881,14 @@ class Room:
             asyncio.get_running_loop()
         except RuntimeError:
             return payload
-        asyncio.create_task(push_game_stats_async(payload))
+        task = asyncio.create_task(push_game_stats_async(payload))
+        self._pending_stats_tasks.add(task)
+        task.add_done_callback(self._pending_stats_tasks.discard)
         return payload
+
+    async def flush_pending_stats_pushes(self) -> None:
+        if self._pending_stats_tasks:
+            await asyncio.gather(*list(self._pending_stats_tasks), return_exceptions=True)
 
     def finalize_and_push_stats(self) -> dict[str, Any] | None:
         if not self.current_game_id or not self.game_player_stats:
@@ -922,6 +955,12 @@ class Room:
             p.name = ""
             p.vote_category = None
             p.reset_stats()
+        elif not p.is_bot and p.last_http_seen is not None:
+            self.pending_http_kicks[pid] = reason
+            p.name = ""
+            p.vote_category = None
+            p.last_http_seen = None
+            p.reset_stats()
         else:
             self.players.pop(pid, None)
         self.refresh_category_locks()
@@ -946,6 +985,9 @@ class Room:
             else DISCONNECT_GRACE_GAME
         )
         for pid, p in list(self.players.items()):
+            if p.ws is None and not p.is_bot and p.last_http_seen is not None:
+                if (now - p.last_http_seen) >= HTTP_ACTIVE_WINDOW and p.disconnected_at is None:
+                    p.disconnected_at = p.last_http_seen + HTTP_ACTIVE_WINDOW
             if not p.is_connected:
                 if not p.joined:
                     self.players.pop(pid, None)
@@ -959,6 +1001,26 @@ class Room:
             self.apply_votes()
             self.check_empty_active_game()
         return changed
+
+    def advance_clock_by_wall_time(self) -> None:
+        """Fait avancer l'horloge en mode serverless / HTTP polling (Vercel)."""
+        if self.has_connections() and self.task is not None and not self.task.done():
+            return
+        now = time.monotonic()
+        elapsed_real = now - self.last_tick
+        if elapsed_real < 0.25:
+            return
+        ticks = int(elapsed_real * self.speed)
+        if ticks <= 0:
+            return
+        self.last_tick += ticks / self.speed
+        self.prune_inactive_players()
+        for _ in range(min(ticks, 300)):
+            self.timer -= 1
+            self.tick_bots()
+            if self.timer <= 0:
+                self.on_timer_expired()
+                break
 
     def select_category(
         self,
@@ -2014,18 +2076,346 @@ async def api_auth_pair_login(body: dict[str, Any] = Body(...)) -> dict[str, Any
     }
 
 
-@app.websocket("/ws/tv")
-async def ws_tv(websocket: WebSocket, room: str | None = None) -> None:
-    await websocket.accept()
+async def handle_tv_command(
+    current: Room, msg: dict[str, Any], client_ip: str = ""
+) -> None:
+    global LAST_PUSH_STATUS
+    cmd = str(msg.get("type") or msg.get("cmd") or "").upper()
+    if cmd == "NEXT":
+        current.advance()
+        await current.broadcast()
+    elif cmd == "TOGGLE_SPEED":
+        current.speed = 5 if current.speed == 1 else 1
+        await current.broadcast()
+    elif cmd == "TOGGLE_VOTE":
+        current.voting_enabled = not current.voting_enabled
+        current.refresh_category_locks()
+        current.apply_votes()
+        await current.broadcast()
+    elif cmd == "SELECT_CATEGORY":
+        if current.phase in ("LOBBY", "PODIUM") and current.select_category(
+            msg.get("category"),
+            msg.get("index"),
+            enforce_available=current.voting_enabled,
+        ):
+            if current.phase == "PODIUM" and msg.get("start"):
+                current.start_game()
+            await current.broadcast()
+    elif cmd == "START_NEXT_CATEGORY":
+        if not current.game_logged and current.game_player_stats:
+            current.finalize_and_push_stats()
+        current.refresh_category_locks()
+        current.cat_index = CATEGORIES.index(current.next_category)
+        if current.joined_players():
+            current.start_game()
+        else:
+            current.back_to_lobby()
+        await current.broadcast()
+    elif cmd == "KICK_PLAYER":
+        target_id = str(msg.get("player_id") or "")
+        if current.kick_player(
+            target_id, "Tu as été retiré de la salle par la régie."
+        ):
+            await current.broadcast()
+    elif cmd == "START_TEST_GAME":
+        current.spawn_test_bots()
+        current.start_game()
+        await current.broadcast()
+    elif cmd == "TEST_GAME_LOBBY":
+        current.spawn_test_bots()
+        if current.phase != "LOBBY":
+            current.back_to_lobby()
+        await current.broadcast()
+    elif cmd == "STOP_TEST_GAME":
+        if current.remove_test_bots():
+            await current.broadcast()
+    elif cmd == "TOGGLE_PAGE_LOCK":
+        AUTH_STATE["page_lock_enabled"] = not bool(AUTH_STATE.get("page_lock_enabled", True))
+        _save_auth_state(AUTH_STATE)
+        for r in list(rooms.values()):
+            await r.broadcast()
+    elif cmd == "SET_PHOTOBOOTH_STORE":
+        current.photobooth_store = str(msg.get("store") or "").strip()[:64]
+        await current.broadcast()
+    elif cmd == "SET_PHOTOBOOTH_CONFIG":
+        if msg.get("init_only") and current.pb_synced_from_tv:
+            return
+        current.pb_synced_from_tv = True
+        raw_stores = msg.get("stores")
+        if isinstance(raw_stores, list):
+            cleaned_stores = []
+            for item in raw_stores[:30]:
+                if isinstance(item, dict):
+                    s_name = str(item.get("name") or "").strip()[:64]
+                    s_url = str(item.get("url") or "").strip()[:256]
+                    if s_name and s_url:
+                        cleaned_stores.append({"name": s_name, "url": s_url})
+            if cleaned_stores:
+                current.pb_stores = cleaned_stores
+        if "store" in msg:
+            s_sel = str(msg.get("store") or "").strip()[:64]
+            if any(s["name"] == s_sel for s in current.pb_stores):
+                current.photobooth_store = s_sel
+            elif current.pb_stores:
+                current.photobooth_store = current.pb_stores[0]["name"]
+        raw_opts = msg.get("opts")
+        if isinstance(raw_opts, dict):
+            speed_sec = raw_opts.get("speedSec", current.pb_opts.get("speedSec", 4))
+            try:
+                speed_sec = int(speed_sec)
+            except (TypeError, ValueError):
+                speed_sec = 4
+            if speed_sec not in (2, 4, 6, 10):
+                speed_sec = 4
+            cta_anim = str(
+                raw_opts.get("ctaAnim")
+                or current.pb_opts.get("ctaAnim")
+                or "neon_zoom"
+            ).strip()
+            if cta_anim not in (
+                "neon_zoom",
+                "flip_3d",
+                "slide_punch",
+                "glitch_cyber",
+                "wave_glow",
+            ):
+                cta_anim = "neon_zoom"
+            lobby_lang = str(
+                raw_opts.get("lobbyLang")
+                or current.pb_opts.get("lobbyLang")
+                or "fr"
+            ).strip().lower()
+            if lobby_lang not in ("fr", "en"):
+                lobby_lang = "fr"
+            current.pb_opts = {
+                "enabled": bool(raw_opts.get("enabled", True)),
+                "speedSec": speed_sec,
+                "order": "desc" if raw_opts.get("order") == "desc" else "asc",
+                "ctaAnim": cta_anim,
+                "lobbyLang": lobby_lang,
+            }
+        if msg.get("refresh"):
+            current.pb_refresh_seq += 1
+        await current.broadcast()
+    elif cmd == "REFRESH_PHOTOBOOTH":
+        current.pb_refresh_seq += 1
+        await current.broadcast()
+    elif cmd == "SET_SHEETS_WEBHOOK":
+        try:
+            saved = set_sheets_webhook_url(str(msg.get("webhook_url") or ""))
+            LAST_PUSH_STATUS = {
+                "ok": True if saved else None,
+                "message": "Webhook enregistré" if saved else "Webhook vidé (var env utilisée)",
+                "at": _now_quebec_str(),
+            }
+        except ValueError as err:
+            LAST_PUSH_STATUS = {
+                "ok": False,
+                "message": str(err),
+                "at": _now_quebec_str(),
+            }
+        await current.broadcast()
+    elif cmd == "TEST_SHEETS_PUSH":
+        test_payload = {
+            "game_id": f"TEST-{int(time.time() * 1000)}",
+            "sheet_id": GOOGLE_SHEET_ID,
+            "category": current.category,
+            "difficulty": current.active_difficulty,
+            "row": [
+                _now_quebec_str(),
+                current.session_ip or client_ip or "Inconnue",
+                max(1, len(current.joined_players())),
+                "14 moy. (Test1: 15/15, Test2: 13/15)",
+                "3m 45s moy. (Test1: 4m 00s, Test2: 3m 30s)",
+                1,
+            ],
+        }
+        await push_game_stats_async(test_payload)
+        await current.broadcast()
+
+
+async def handle_player_command(
+    room: Room, player: Player, msg: dict[str, Any]
+) -> str | None:
+    kind = str(msg.get("type", "")).upper()
+    pid = player.id
+    if kind == "JOIN":
+        name = " ".join(str(msg.get("name", "")).split())[:MAX_NAME_LENGTH]
+        avatar = str(msg.get("avatar", "🙂")).strip()[:8] or "🙂"
+        if not name:
+            return "Choisis un pseudo."
+        player.name = name
+        player.avatar = avatar
+        player.disconnected_at = None
+        player.missed_streak = 0
+        if "beginner" in msg:
+            player.beginner = bool(msg.get("beginner"))
+        if "lang" in msg:
+            player.lang = "en" if str(msg.get("lang") or "").strip().lower() == "en" else "fr"
+        if "vote_category" in msg or "category" in msg:
+            vote_cat = msg.get("vote_category", msg.get("category"))
+            if vote_cat in room.available_categories():
+                player.vote_category = vote_cat
+            elif vote_cat is None or vote_cat == "":
+                player.vote_category = None
+        room.register_player_in_game(player)
+        room.refresh_category_locks()
+        room.apply_votes()
+        await room.broadcast()
+    elif kind == "LEAVE":
+        room.mark_player_left_game(pid)
+        player.name = ""
+        player.vote_category = None
+        player.disconnected_at = None
+        player.last_http_seen = None
+        player.reset_stats()
+        room.refresh_category_locks()
+        room.apply_votes()
+        room.check_empty_active_game()
+        await room.broadcast()
+    elif kind == "VOTE":
+        if not player.joined:
+            return None
+        if "beginner" in msg:
+            player.beginner = bool(msg.get("beginner"))
+        if "lang" in msg:
+            player.lang = "en" if str(msg.get("lang") or "").strip().lower() == "en" else "fr"
+        if "category" in msg and room.phase in ("LOBBY", "PODIUM"):
+            vote_cat = msg.get("category")
+            if vote_cat in room.available_categories():
+                player.vote_category = vote_cat
+            elif vote_cat is None or vote_cat == "":
+                player.vote_category = None
+        room.refresh_category_locks()
+        room.apply_votes()
+        await room.broadcast()
+    elif kind == "ANSWER":
+        try:
+            choice = int(msg.get("choice"))
+        except (TypeError, ValueError):
+            return None
+        if (
+            room.phase == "QUESTION"
+            and player.joined
+            and player.answer is None
+            and 0 <= choice <= 3
+        ):
+            player.answer = choice
+            player.answer_remaining = room.remaining_precise()
+            player.missed_streak = 0
+            if room.all_answered():
+                room.reveal()
+            await room.broadcast()
+    elif kind == "SHARE":
+        if player.joined and room.phase == "PODIUM":
+            room.game_shares_count += 1
+            if pid in room.game_player_stats:
+                room.game_player_stats[pid]["shares"] += 1
+            room.trigger_stats_push()
+    return None
+
+
+def _get_or_create_tv_room(room_param: str | None) -> Room:
     cleanup_rooms()
-    code = normalize_code(room)
+    code = normalize_code(room_param)
     current = rooms.get(code) if code else None
     if current is None:
-        # Reconnexion après redémarrage : on garde le même code s'il est valide.
         if len(code) != CODE_LENGTH or code in rooms:
             code = generate_code()
         current = Room(code)
         rooms[code] = current
+    return current
+
+
+@app.get("/api/tv/state")
+async def api_tv_state(request: Request, room: str | None = None) -> dict[str, Any]:
+    current = _get_or_create_tv_room(room)
+    tv_ip = _extract_client_ip(request)
+    if tv_ip and tv_ip != "Inconnue":
+        current.session_ip = tv_ip
+    current.empty_since = None
+    current.advance_clock_by_wall_time()
+    if IS_VERCEL:
+        await current.flush_pending_stats_pushes()
+    return {"ok": True, "room": current.code, "state": current.tv_state()}
+
+
+@app.post("/api/tv/cmd")
+async def api_tv_cmd(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    current = _get_or_create_tv_room(str(body.get("room") or ""))
+    tv_ip = _extract_client_ip(request)
+    if tv_ip and tv_ip != "Inconnue":
+        current.session_ip = tv_ip
+    current.empty_since = None
+    current.advance_clock_by_wall_time()
+    await handle_tv_command(current, body, client_ip=tv_ip)
+    if IS_VERCEL:
+        await current.flush_pending_stats_pushes()
+    return {"ok": True, "room": current.code, "state": current.tv_state()}
+
+
+@app.get("/api/player/state")
+async def api_player_state(
+    request: Request, room: str = "", player_id: str = ""
+) -> dict[str, Any]:
+    r_obj = rooms.get(normalize_code(room))
+    if r_obj is None:
+        return {
+            "ok": False,
+            "error": "Salle introuvable. Vérifiez le code affiché sur la TV.",
+        }
+    if not r_obj.session_ip:
+        r_obj.session_ip = _extract_client_ip(request)
+    pid = re.sub(r"[^A-Za-z0-9_-]", "", player_id)[:64] or generate_code()
+    if pid in r_obj.pending_http_kicks:
+        reason = r_obj.pending_http_kicks.pop(pid)
+        return {"ok": True, "kicked": True, "reason": reason}
+    player = r_obj.players.get(pid)
+    if player is None:
+        player = Player(pid)
+        r_obj.players[pid] = player
+    player.last_http_seen = time.monotonic()
+    player.disconnected_at = None
+    if player.joined:
+        r_obj.register_player_in_game(player)
+    r_obj.advance_clock_by_wall_time()
+    if IS_VERCEL:
+        await r_obj.flush_pending_stats_pushes()
+    return {"ok": True, "state": r_obj.player_state(player)}
+
+
+@app.post("/api/player/cmd")
+async def api_player_cmd(
+    request: Request, body: dict[str, Any] = Body(...)
+) -> dict[str, Any]:
+    r_obj = rooms.get(normalize_code(str(body.get("room") or "")))
+    if r_obj is None:
+        return {
+            "ok": False,
+            "error": "Salle introuvable. Vérifiez le code affiché sur la TV.",
+        }
+    if not r_obj.session_ip:
+        r_obj.session_ip = _extract_client_ip(request)
+    pid = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("player_id") or ""))[:64] or generate_code()
+    player = r_obj.players.get(pid)
+    if player is None:
+        player = Player(pid)
+        r_obj.players[pid] = player
+    player.last_http_seen = time.monotonic()
+    player.disconnected_at = None
+    r_obj.advance_clock_by_wall_time()
+    err = await handle_player_command(r_obj, player, body)
+    if IS_VERCEL:
+        await r_obj.flush_pending_stats_pushes()
+    if err:
+        return {"ok": False, "error": err, "state": r_obj.player_state(player)}
+    return {"ok": True, "state": r_obj.player_state(player)}
+
+
+@app.websocket("/ws/tv")
+async def ws_tv(websocket: WebSocket, room: str | None = None) -> None:
+    await websocket.accept()
+    current = _get_or_create_tv_room(room)
 
     tv_ip = _extract_client_ip(websocket)
     if tv_ip and tv_ip != "Inconnue":
@@ -2045,159 +2435,7 @@ async def ws_tv(websocket: WebSocket, room: str | None = None) -> None:
                 continue
             if not isinstance(msg, dict):
                 continue
-            cmd = str(msg.get("type") or msg.get("cmd") or "").upper()
-            if cmd == "NEXT":
-                current.advance()
-                await current.broadcast()
-            elif cmd == "TOGGLE_SPEED":
-                current.speed = 5 if current.speed == 1 else 1
-                await current.broadcast()
-            elif cmd == "TOGGLE_VOTE":
-                current.voting_enabled = not current.voting_enabled
-                current.refresh_category_locks()
-                current.apply_votes()
-                await current.broadcast()
-            elif cmd == "SELECT_CATEGORY":
-                if current.phase in ("LOBBY", "PODIUM") and current.select_category(
-                    msg.get("category"),
-                    msg.get("index"),
-                    enforce_available=current.voting_enabled,
-                ):
-                    if current.phase == "PODIUM" and msg.get("start"):
-                        current.start_game()
-                    await current.broadcast()
-            elif cmd == "START_NEXT_CATEGORY":
-                if not current.game_logged and current.game_player_stats:
-                    current.finalize_and_push_stats()
-                current.refresh_category_locks()
-                current.cat_index = CATEGORIES.index(current.next_category)
-                if current.joined_players():
-                    current.start_game()
-                else:
-                    current.back_to_lobby()
-                await current.broadcast()
-            elif cmd == "KICK_PLAYER":
-                target_id = str(msg.get("player_id") or "")
-                if current.kick_player(
-                    target_id, "Tu as été retiré de la salle par la régie."
-                ):
-                    await current.broadcast()
-            elif cmd == "START_TEST_GAME":
-                current.spawn_test_bots()
-                current.start_game()
-                await current.broadcast()
-            elif cmd == "TEST_GAME_LOBBY":
-                current.spawn_test_bots()
-                if current.phase != "LOBBY":
-                    current.back_to_lobby()
-                await current.broadcast()
-            elif cmd == "STOP_TEST_GAME":
-                if current.remove_test_bots():
-                    await current.broadcast()
-            elif cmd == "TOGGLE_PAGE_LOCK":
-                AUTH_STATE["page_lock_enabled"] = not bool(AUTH_STATE.get("page_lock_enabled", True))
-                _save_auth_state(AUTH_STATE)
-                for r in list(rooms.values()):
-                    await r.broadcast()
-            elif cmd == "SET_PHOTOBOOTH_STORE":
-                current.photobooth_store = str(msg.get("store") or "").strip()[:64]
-                await current.broadcast()
-            elif cmd == "SET_PHOTOBOOTH_CONFIG":
-                if msg.get("init_only") and current.pb_synced_from_tv:
-                    continue
-                current.pb_synced_from_tv = True
-                raw_stores = msg.get("stores")
-                if isinstance(raw_stores, list):
-                    cleaned_stores = []
-                    for item in raw_stores[:30]:
-                        if isinstance(item, dict):
-                            s_name = str(item.get("name") or "").strip()[:64]
-                            s_url = str(item.get("url") or "").strip()[:256]
-                            if s_name and s_url:
-                                cleaned_stores.append({"name": s_name, "url": s_url})
-                    if cleaned_stores:
-                        current.pb_stores = cleaned_stores
-                if "store" in msg:
-                    s_sel = str(msg.get("store") or "").strip()[:64]
-                    if any(s["name"] == s_sel for s in current.pb_stores):
-                        current.photobooth_store = s_sel
-                    elif current.pb_stores:
-                        current.photobooth_store = current.pb_stores[0]["name"]
-                raw_opts = msg.get("opts")
-                if isinstance(raw_opts, dict):
-                    speed_sec = raw_opts.get("speedSec", current.pb_opts.get("speedSec", 4))
-                    try:
-                        speed_sec = int(speed_sec)
-                    except (TypeError, ValueError):
-                        speed_sec = 4
-                    if speed_sec not in (2, 4, 6, 10):
-                        speed_sec = 4
-                    cta_anim = str(
-                        raw_opts.get("ctaAnim")
-                        or current.pb_opts.get("ctaAnim")
-                        or "neon_zoom"
-                    ).strip()
-                    if cta_anim not in (
-                        "neon_zoom",
-                        "flip_3d",
-                        "slide_punch",
-                        "glitch_cyber",
-                        "wave_glow",
-                    ):
-                        cta_anim = "neon_zoom"
-                    lobby_lang = str(
-                        raw_opts.get("lobbyLang")
-                        or current.pb_opts.get("lobbyLang")
-                        or "fr"
-                    ).strip().lower()
-                    if lobby_lang not in ("fr", "en"):
-                        lobby_lang = "fr"
-                    current.pb_opts = {
-                        "enabled": bool(raw_opts.get("enabled", True)),
-                        "speedSec": speed_sec,
-                        "order": "desc" if raw_opts.get("order") == "desc" else "asc",
-                        "ctaAnim": cta_anim,
-                        "lobbyLang": lobby_lang,
-                    }
-                if msg.get("refresh"):
-                    current.pb_refresh_seq += 1
-                await current.broadcast()
-            elif cmd == "REFRESH_PHOTOBOOTH":
-                current.pb_refresh_seq += 1
-                await current.broadcast()
-            elif cmd == "SET_SHEETS_WEBHOOK":
-                global LAST_PUSH_STATUS
-                try:
-                    saved = set_sheets_webhook_url(str(msg.get("webhook_url") or ""))
-                    LAST_PUSH_STATUS = {
-                        "ok": True if saved else None,
-                        "message": "Webhook enregistré" if saved else "Webhook vidé (var env utilisée)",
-                        "at": _now_quebec_str(),
-                    }
-                except ValueError as err:
-                    LAST_PUSH_STATUS = {
-                        "ok": False,
-                        "message": str(err),
-                        "at": _now_quebec_str(),
-                    }
-                await current.broadcast()
-            elif cmd == "TEST_SHEETS_PUSH":
-                test_payload = {
-                    "game_id": f"TEST-{int(time.time() * 1000)}",
-                    "sheet_id": GOOGLE_SHEET_ID,
-                    "category": current.category,
-                    "difficulty": current.active_difficulty,
-                    "row": [
-                        _now_quebec_str(),
-                        current.session_ip or _extract_client_ip(websocket),
-                        max(1, len(current.joined_players())),
-                        "14 moy. (Test1: 15/15, Test2: 13/15)",
-                        "3m 45s moy. (Test1: 4m 00s, Test2: 3m 30s)",
-                        1,
-                    ],
-                }
-                await push_game_stats_async(test_payload)
-                await current.broadcast()
+            await handle_tv_command(current, msg, client_ip=tv_ip)
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -2249,85 +2487,9 @@ async def ws_player(websocket: WebSocket, room_code: str, player_id: str) -> Non
                 continue
             if not isinstance(msg, dict):
                 continue
-            kind = str(msg.get("type", "")).upper()
-
-            if kind == "JOIN":
-                name = " ".join(str(msg.get("name", "")).split())[:MAX_NAME_LENGTH]
-                avatar = str(msg.get("avatar", "🙂")).strip()[:8] or "🙂"
-                if not name:
-                    await safe_send(websocket, {"type": "error", "message": "Choisis un pseudo."})
-                    continue
-                player.name = name
-                player.avatar = avatar
-                player.disconnected_at = None
-                player.missed_streak = 0
-                if "beginner" in msg:
-                    player.beginner = bool(msg.get("beginner"))
-                if "lang" in msg:
-                    player.lang = "en" if str(msg.get("lang") or "").strip().lower() == "en" else "fr"
-                if "vote_category" in msg or "category" in msg:
-                    vote_cat = msg.get("vote_category", msg.get("category"))
-                    if vote_cat in room.available_categories():
-                        player.vote_category = vote_cat
-                    elif vote_cat is None or vote_cat == "":
-                        player.vote_category = None
-                room.register_player_in_game(player)
-                room.refresh_category_locks()
-                room.apply_votes()
-                await room.broadcast()
-
-            elif kind == "LEAVE":
-                room.mark_player_left_game(pid)
-                player.name = ""
-                player.vote_category = None
-                player.disconnected_at = None
-                player.reset_stats()
-                room.refresh_category_locks()
-                room.apply_votes()
-                room.check_empty_active_game()
-                await room.broadcast()
-
-            elif kind == "VOTE":
-                if not player.joined:
-                    continue
-                if "beginner" in msg:
-                    player.beginner = bool(msg.get("beginner"))
-                if "lang" in msg:
-                    player.lang = "en" if str(msg.get("lang") or "").strip().lower() == "en" else "fr"
-                if "category" in msg and room.phase in ("LOBBY", "PODIUM"):
-                    vote_cat = msg.get("category")
-                    if vote_cat in room.available_categories():
-                        player.vote_category = vote_cat
-                    elif vote_cat is None or vote_cat == "":
-                        player.vote_category = None
-                room.refresh_category_locks()
-                room.apply_votes()
-                await room.broadcast()
-
-            elif kind == "ANSWER":
-                try:
-                    choice = int(msg.get("choice"))
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    room.phase == "QUESTION"
-                    and player.joined
-                    and player.answer is None
-                    and 0 <= choice <= 3
-                ):
-                    player.answer = choice  # réponse verrouillée
-                    player.answer_remaining = room.remaining_precise()
-                    player.missed_streak = 0
-                    if room.all_answered():
-                        room.reveal()
-                    await room.broadcast()
-
-            elif kind == "SHARE":
-                if player.joined and room.phase == "PODIUM":
-                    room.game_shares_count += 1
-                    if pid in room.game_player_stats:
-                        room.game_player_stats[pid]["shares"] += 1
-                    room.trigger_stats_push()
+            err = await handle_player_command(room, player, msg)
+            if err:
+                await safe_send(websocket, {"type": "error", "message": err})
     except WebSocketDisconnect:
         pass
     except Exception:

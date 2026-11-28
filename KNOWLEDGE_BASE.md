@@ -16,6 +16,7 @@
 | [questions.json](questions.json) | Banque de questions structurée | **300 questions uniques** : 5 catégories de base × 2 niveaux (`standard` et `debutant`) × 30 questions |
 | [google_sheets_webhook.gs](google_sheets_webhook.gs) | Script Google Apps Script (Webhook Drive) | À coller dans *Extensions → Apps Script* du Google Sheet cible (`1ZJ-sDjjC74DrQmhNJDXOargA7OH-4HJJ2ecenpQX0sI`) pour recevoir et mettre à jour les 6 colonnes KPI automatiquement |
 | [requirements.txt](requirements.txt) | Dépendances Python | `fastapi==0.165.0`, `uvicorn[standard]==0.54.0`, `websockets==17.4` |
+| [vercel.json](vercel.json) | Configuration de déploiement Vercel | Builds `@vercel/python` (`server.py`) et `@vercel/static` (`static/**`), routage direct `/static/(.*)` sur CDN (vidéo MP4 avec HTTP Range) et fallback HTTP Polling/Commandes |
 | [.github/dependabot.yml](.github/dependabot.yml) | Mises à jour automatisées des dépendances | Vérification hebdomadaire (`pip` et `github-actions`, lundis 08h00 `America/Toronto`) ciblant `merge-photobooth` |
 | [.github/workflows/security.yml](.github/workflows/security.yml) | Audit de vulnérabilités & sécurité CI | GitHub Actions : `pip-audit` (CVE Python), `bandit` (analyse statique de sécurité sur `server.py`) et `py_compile` |
 | [.gitignore](.gitignore) | Exclusions Git | `__pycache__/`, `*.py[cod]`, `.venv/`, `venv/`, `.env`, `.DS_Store` |
@@ -272,6 +273,10 @@ Les navigateurs intégrés des téléviseurs Samsung Tizen disposent de CPU/GPU 
 - `POST /api/auth/pair-create` — Crée une session QR temporaire (`AUTH_PAIR_TTL = 600 s`) liée à la salle
 - `GET /api/auth/pair-status?code=...&consume=0|1` — Polling TV de validation QR (consomme le code à `consume=1`)
 - `POST /api/auth/pair-login` — Valide identifiant + mot de passe depuis le cellulaire pour approuver la session QR (et ouvrir la Régie Mobile pour `AdminLGE`)
+- `GET /api/tv/state?room=XXXXX` — État complet TV (`tv_state()`) + progression horloge murale (`advance_clock_by_wall_time()`) pour le mode HTTP Serverless (Vercel)
+- `POST /api/tv/cmd` — Exécute n'importe quelle commande TV/Régie (`NEXT`, `TOGGLE_SPEED`, `TOGGLE_VOTE`, `SELECT_CATEGORY`, `START_TEST_GAME`, `SET_PHOTOBOOTH_CONFIG`, etc.) en HTTP et retourne l'état mis à jour
+- `GET /api/player/state?room=XXXXX&player_id=YYYYY` — État joueur (`player_state()`) + détection d'exclusion en mode HTTP Serverless (Vercel)
+- `POST /api/player/cmd` — Exécute une action joueur (`JOIN`, `VOTE`, `ANSWER`, `SHARE`, `LEAVE`) en HTTP et retourne immédiatement le nouvel état joueur
 
 ### WebSocket TV : `/ws/tv?room=XXXXX`
 - **Serveur → TV** :
@@ -314,7 +319,7 @@ Les navigateurs intégrés des téléviseurs Samsung Tizen disposent de CPU/GPU 
 
 ---
 
-## 12. Commandes d'exploitation & Déploiement (Local, Render, GitHub)
+## 12. Commandes d'exploitation & Déploiement (Local, Render, Vercel, GitHub)
 
 ### Lancement en local
 ```powershell
@@ -331,6 +336,12 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 - **Variables d'environnement recommandées** :
   - `GOOGLE_SHEETS_WEBHOOK_URL` = URL `/exec` de la Web App déployée depuis [google_sheets_webhook.gs](google_sheets_webhook.gs)
   - Optionnelles : `LGE_DEFAULT_PASSWORD` (`LGE2026`), `ADMIN_DEFAULT_PASSWORD` (`Admin2026!`), `LGE_AUTH_SECRET`
+
+### Configuration Vercel ([vercel.json](vercel.json))
+- **Compatibilité hybride WebSocket + HTTP Polling** :
+  - Les fonctions Serverless Python de Vercel ne maintenant pas de connexions WebSocket persistantes, [static/index.html](static/index.html) bascule automatiquement sur les routes HTTP `/api/tv/state`, `/api/tv/cmd`, `/api/player/state` et `/api/player/cmd` dès qu'il s'exécute sur `*.vercel.app` (ou si la poignée de main WebSocket initiale échoue).
+  - L'horloge de la partie progresse alors par temps mural réel (`Room.advance_clock_by_wall_time()`), le système de fichiers en lecture seule `/var/task` bascule automatiquement ses écritures runtime vers `/tmp` (`WRITABLE_DIR`), et les envois KPI Google Sheets sont vidés avant la fin de la requête HTTP (`flush_pending_stats_pushes()`).
+  - La vidéo de fond `/static/fond-quiz.mp4` est servie directement par le CDN statique Vercel (`@vercel/static`) avec support HTTP Range (`206 Partial Content`).
 
 ### Synchronisation GitHub (`JoSurvie/quiz-arena-live`) & Sécurité (Dependabot / CI)
 - La branche contenant toutes les évolutions (Photobooth, 300 questions, Gamification, Anti-AFK, Mix Aléatoire, Optimisations Samsung TV, Export KPI Google Sheets, Auth `LGE`/`AdminLGE`, Dependabot & Audit de vulnérabilités) est **`merge-photobooth`**.
